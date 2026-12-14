@@ -13,7 +13,7 @@ class PrefManager(context: Context) {
     fun getPlaylists(): MutableList<PlaylistSource> {
         val json = prefs.getString("playlists", null) ?: return mutableListOf()
         val type = object : TypeToken<MutableList<PlaylistSource>>() {}.type
-        return gson.fromJson(json, type) ?: mutableListOf()
+        return gson.fromJson<MutableList<PlaylistSource>>(json, type) ?: mutableListOf()
     }
 
     fun savePlaylists(list: List<PlaylistSource>) {
@@ -38,13 +38,13 @@ class PrefManager(context: Context) {
     fun getChannels(): MutableList<Channel> {
         val json = prefs.getString("cached_channels", null) ?: return mutableListOf()
         val type = object : TypeToken<MutableList<Channel>>() {}.type
-        return gson.fromJson(json, type) ?: mutableListOf()
+        return gson.fromJson<MutableList<Channel>>(json, type) ?: mutableListOf()
     }
 
     fun getCustomNumbers(): MutableMap<String, Int> {
         val json = prefs.getString("custom_numbers", null) ?: return mutableMapOf()
         val type = object : TypeToken<MutableMap<String, Int>>() {}.type
-        return gson.fromJson(json, type) ?: mutableListOf()
+        return gson.fromJson<MutableMap<String, Int>>(json, type) ?: mutableMapOf()
     }
 
     fun setCustomChannelNumber(channelId: String, newNumber: Int) {
