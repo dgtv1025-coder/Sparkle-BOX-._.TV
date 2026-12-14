@@ -29,13 +29,16 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.PlayerView
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
@@ -92,8 +95,8 @@ class MainActivity : AppCompatActivity() {
 
     private val sharedHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(25, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .build()
@@ -282,11 +285,40 @@ class MainActivity : AppCompatActivity() {
             } else {
                 channel.streamUrl
             }
-            startExoPlayer(playableUrl, channel, retriedFallback = false)
+            startExoPlayer(playableUrl, channel, attempt = 0)
         }
     }
 
-    private fun startExoPlayer(rawUrl: String, channel: Channel, retriedFallback: Boolean) {
+    private fun detectMimeType(url: String, forceType: String?): String? {
+        if (!forceType.isNullOrBlank()) return forceType
+        val lower = url.substringBefore("?").lowercase(Locale.ROOT)
+        return when {
+            lower.endsWith(".m3u8") || lower.contains("m3u8") -> MimeTypes.APPLICATION_M3U8
+            lower.endsWith(".mpd") || lower.contains(".mpd") -> MimeTypes.APPLICATION_MPD
+            lower.endsWith(".ts") || lower.contains("/ts/") -> MimeTypes.APPLICATION_MP2T
+            lower.endsWith(".mp4") -> MimeTypes.VIDEO_MP4
+            else -> null
+        }
+    }
+
+    private fun buildFallbackUrls(originalUrl: String): List<Pair<String, String?>> {
+        val list = mutableListOf<Pair<String, String?>>()
+        val basePart = originalUrl.substringBefore("?")
+        val queryPart = if (originalUrl.contains("?")) "?" + originalUrl.substringAfter("?") else ""
+
+        if (basePart.endsWith(".m3u8", ignoreCase = true)) {
+            list.add(basePart.dropLast(5) + ".ts" + queryPart to MimeTypes.APPLICATION_MP2T)
+        } else if (basePart.endsWith(".ts", ignoreCase = true)) {
+            list.add(basePart.dropLast(3) + ".m3u8" + queryPart to MimeTypes.APPLICATION_M3U8)
+        } else {
+            // Extensionless or dynamic live URL: try HLS first, then MPEG-TS
+            list.add(originalUrl to MimeTypes.APPLICATION_M3U8)
+            list.add(originalUrl to MimeTypes.APPLICATION_MP2T)
+        }
+        return list
+    }
+
+    private fun startExoPlayer(rawUrl: String, channel: Channel, attempt: Int) {
         player?.release()
 
         var cleanUrl = rawUrl.trim()
@@ -310,13 +342,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val ua = if (channel.isStalkerCmd) {
-            customUa.ifBlank { "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3" }
+        val fallbacks = buildFallbackUrls(cleanUrl)
+        val (targetUrl, explicitMime) = if (attempt == 0) {
+            cleanUrl to detectMimeType(cleanUrl, null)
         } else {
-            customUa.ifBlank { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/533.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/533.36" }
+            val idx = attempt - 1
+            if (idx < fallbacks.size) fallbacks[idx] else cleanUrl to null
         }
 
-        val headers = mutableMapOf("User-Agent" to ua)
+        val ua = if (attempt % 2 == 1) {
+            "VLC/3.0.20 LibVLC/3.0.20"
+        } else if (channel.isStalkerCmd) {
+            customUa.ifBlank { "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3" }
+        } else {
+            customUa.ifBlank { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" }
+        }
+
+        val headers = mutableMapOf(
+            "User-Agent" to ua,
+            "Accept" to "*/*",
+            "Connection" to "keep-alive"
+        )
         if (customReferer.isNotBlank()) {
             headers["Referer"] = customReferer
         }
@@ -336,14 +382,23 @@ class MainActivity : AppCompatActivity() {
             .setDefaultRequestProperties(headers)
         val dataSourceFactory = DefaultDataSource.Factory(this, httpFactory)
 
-        val exo = ExoPlayer.Builder(this)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+
+        val renderersFactory = DefaultRenderersFactory(this)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+
+        val exo = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory))
             .build()
 
         playerView.player = exo
         player = exo
 
-        val mediaItemBuilder = MediaItem.Builder().setUri(cleanUrl)
+        val mediaItemBuilder = MediaItem.Builder().setUri(targetUrl)
+        if (explicitMime != null) {
+            mediaItemBuilder.setMimeType(explicitMime)
+        }
 
         if (channel.drmScheme.contains("clearkey", ignoreCase = true) && channel.drmLicenseUrl.isNotBlank()) {
             mediaItemBuilder.setDrmConfiguration(
@@ -365,22 +420,13 @@ class MainActivity : AppCompatActivity() {
 
         exo.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                if (!retriedFallback && currentChannel?.id == channel.id) {
-                    val altUrl = when {
-                        cleanUrl.endsWith(".m3u8", ignoreCase = true) ->
-                            cleanUrl.dropLast(5) + ".ts"
-                        cleanUrl.endsWith(".ts", ignoreCase = true) ->
-                            cleanUrl.dropLast(3) + ".m3u8"
-                        else -> ""
-                    }
-                    if (altUrl.isNotBlank()) {
-                        startExoPlayer(altUrl, channel, retriedFallback = true)
-                        return
-                    }
+                if (currentChannel?.id == channel.id && attempt <= fallbacks.size) {
+                    startExoPlayer(rawUrl, channel, attempt = attempt + 1)
+                    return
                 }
                 Toast.makeText(
                     this@MainActivity,
-                    "Stream error (${error.errorCodeName}): Server rejected stream",
+                    "Stream unavailable (${error.errorCodeName})",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -514,7 +560,7 @@ class MainActivity : AppCompatActivity() {
                 showSettingsDialog()
                 return true
             }
-              KeyEvent.KEYCODE_BACK -> {
+            KeyEvent.KEYCODE_BACK -> {
                 if (guideOverlay.visibility == View.VISIBLE) {
                     guideOverlay.visibility = View.GONE
                     return true
@@ -526,6 +572,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun zapChannel(step: Int) {
+        if (allChannels.isEmpty()) return
+        val currentIdx = allChannels.indexOfFirst { it.id == currentChannel?.id }.coerceAtLeast(0)
+        val nextIdx = (currentIdx + step + allChannels.size) % allChannels.size
+        playChannel(allChannels[nextIdx])
     }
 
     private fun showEditChannelNumberDialog(channel: Channel) {
@@ -554,12 +607,6 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
-    }
-        private fun zapChannel(step: Int) {
-        if (allChannels.isEmpty()) return
-        val currentIdx = allChannels.indexOfFirst { it.id == currentChannel?.id }.coerceAtLeast(0)
-        val nextIdx = (currentIdx + step + allChannels.size) % allChannels.size
-        playChannel(allChannels[nextIdx])
     }
 
     private fun showSettingsDialog() {
@@ -725,4 +772,3 @@ class MainActivity : AppCompatActivity() {
         player?.release()
     }
 }
-
