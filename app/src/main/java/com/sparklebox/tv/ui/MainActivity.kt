@@ -7,7 +7,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.InputType
-import android.util.Base64
 import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.View
@@ -39,10 +38,6 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.drm.DefaultDrmSessionManager
-import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
-import androidx.media3.exoplayer.drm.HttpMediaDrmCallback
-import androidx.media3.exoplayer.drm.LocalMediaDrmCallback
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.PlayerView
@@ -57,8 +52,6 @@ import com.sparklebox.tv.network.IptvEngine
 import com.sparklebox.tv.storage.PrefManager
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
-import org.json.JSONArray
-import org.json.JSONObject
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -327,73 +320,6 @@ class MainActivity : AppCompatActivity() {
         return candidates
     }
 
-    private fun hexToBase64Url(hex: String): String {
-        val cleanHex = hex.trim().replace("-", "")
-        val bytes = ByteArray(cleanHex.length / 2)
-        for (i in bytes.indices) {
-            bytes[i] = cleanHex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
-        }
-        return Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
-    }
-
-    private fun buildClearKeyJwkJson(licenseKeyRaw: String): ByteArray? {
-        val trimmed = licenseKeyRaw.trim()
-        if (trimmed.startsWith("{")) return trimmed.toByteArray(Charsets.UTF_8)
-
-        val parts = trimmed.split(":")
-        if (parts.size != 2) return null
-
-        val kidB64 = if (parts[0].matches(Regex("[0-9a-fA-F]{32}"))) hexToBase64Url(parts[0]) else parts[0].trim()
-        val keyB64 = if (parts[1].matches(Regex("[0-9a-fA-F]{32}"))) hexToBase64Url(parts[1]) else parts[1].trim()
-
-        val keyObj = JSONObject().apply {
-            put("kty", "oct")
-            put("k", keyB64)
-            put("kid", kidB64)
-        }
-        val root = JSONObject().apply {
-            put("keys", JSONArray().put(keyObj))
-            put("type", "temporary")
-        }
-        return root.toString().toByteArray(Charsets.UTF_8)
-    }
-
-    private fun buildDrmProvider(
-        channel: Channel,
-        httpFactory: OkHttpDataSource.Factory
-    ): DrmSessionManagerProvider? {
-        val scheme = channel.drmScheme.trim().lowercase(Locale.ROOT)
-        val license = channel.drmLicenseUrl.trim()
-        if (scheme.isBlank() && license.isBlank()) return null
-
-        val uuid = when {
-            scheme.contains("clearkey") || (!license.startsWith("http", true) && license.contains(":")) -> C.CLEARKEY_UUID
-            scheme.contains("widevine") -> C.WIDEVINE_UUID
-            else -> C.CLEARKEY_UUID
-        }
-
-        if (uuid == C.CLEARKEY_UUID && !license.startsWith("http", true)) {
-            val jwkBytes = buildClearKeyJwkJson(license)
-            if (jwkBytes != null) {
-                val callback = LocalMediaDrmCallback(jwkBytes)
-                val manager = DefaultDrmSessionManager.Builder()
-                    .setUuidAndExoMediaDrmProvider(C.CLEARKEY_UUID, androidx.media3.exoplayer.drm.FrameworkMediaDrm.DEFAULT_PROVIDER)
-                    .build(callback)
-                return DrmSessionManagerProvider { manager }
-            }
-        }
-
-        if (license.startsWith("http", true)) {
-            val callback = HttpMediaDrmCallback(license, httpFactory)
-            val manager = DefaultDrmSessionManager.Builder()
-                .setUuidAndExoMediaDrmProvider(uuid, androidx.media3.exoplayer.drm.FrameworkMediaDrm.DEFAULT_PROVIDER)
-                .build(callback)
-            return DrmSessionManagerProvider { manager }
-        }
-
-        return null
-    }
-
     private fun startExoPlayer(rawUrl: String, channel: Channel, attempt: Int) {
         player?.let { existing ->
             playerListener?.let { existing.removeListener(it) }
@@ -480,13 +406,8 @@ class MainActivity : AppCompatActivity() {
             .setBufferDurationsMs(4000, 15000, 1000, 2000)
             .build()
 
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
-        buildDrmProvider(channel, httpFactory)?.let { drmProvider ->
-            mediaSourceFactory.setDrmSessionManagerProvider(drmProvider)
-        }
-
         val exo = ExoPlayer.Builder(this, renderersFactory)
-            .setMediaSourceFactory(mediaSourceFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory))
             .setLoadControl(loadControl)
             .build()
 
@@ -496,6 +417,20 @@ class MainActivity : AppCompatActivity() {
         val mediaItemBuilder = MediaItem.Builder().setUri(targetUrl)
         if (mimeType != null) {
             mediaItemBuilder.setMimeType(mimeType)
+        }
+
+        if (channel.drmScheme.contains("clearkey", ignoreCase = true) && channel.drmLicenseUrl.startsWith("http", true)) {
+            mediaItemBuilder.setDrmConfiguration(
+                MediaItem.DrmConfiguration.Builder(C.CLEARKEY_UUID)
+                    .setLicenseUri(channel.drmLicenseUrl)
+                    .build()
+            )
+        } else if (channel.drmScheme.contains("widevine", ignoreCase = true) && channel.drmLicenseUrl.startsWith("http", true)) {
+            mediaItemBuilder.setDrmConfiguration(
+                MediaItem.DrmConfiguration.Builder(C.WIDEVINE_UUID)
+                    .setLicenseUri(channel.drmLicenseUrl)
+                    .build()
+            )
         }
 
         val listener = object : Player.Listener {
@@ -514,7 +449,8 @@ class MainActivity : AppCompatActivity() {
         playerListener = listener
         exo.addListener(listener)
 
-        exo.setMediaItem(mediaItemBuilder.build())        exo.playWhenReady = true
+        exo.setMediaItem(mediaItemBuilder.build())
+        exo.playWhenReady = true
         exo.prepare()
     }
 
