@@ -308,10 +308,8 @@ class MainActivity : AppCompatActivity() {
         val basePart = cleanUrl.substringBefore("?")
         val queryPart = if (cleanUrl.contains("?")) "?" + cleanUrl.substringAfter("?") else ""
 
-        // Attempt 1: Same URL with VLC user agent and auto-detected mime
         candidates.add(cleanUrl to detectStrictMimeType(cleanUrl))
 
-        // Attempt 2 & 3: Swap .m3u8 <-> .ts only when explicit extension exists
         if (basePart.endsWith(".m3u8", ignoreCase = true)) {
             val tsUrl = basePart.dropLast(5) + ".ts" + queryPart
             candidates.add(tsUrl to MimeTypes.VIDEO_MP2T)
@@ -443,7 +441,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 Toast.makeText(
                     this@MainActivity,
-                    "Stream error (${error.errorCodeName})",
+                    "Stream error (${error.errorCodeName} / ${error.errorCode})",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -514,8 +512,7 @@ class MainActivity : AppCompatActivity() {
         currentCategoryIndex = (currentCategoryIndex + delta + categories.size) % categories.size
         val selectedCat = categories[currentCategoryIndex]
         tvCategoryHeader.text = selectedCat
-        filteredChannels = if (selectedCat == "All Channels") {
-            allChannels
+        filteredChannels = if (selectedCat == "All Channels") {            allChannels
         } else {
             allChannels.filter { it.category.equals(selectedCat, ignoreCase = true) }
         }
