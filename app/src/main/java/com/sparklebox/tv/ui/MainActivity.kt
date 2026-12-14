@@ -514,4 +514,215 @@ class MainActivity : AppCompatActivity() {
                 showSettingsDialog()
                 return true
             }
-  
+              KeyEvent.KEYCODE_BACK -> {
+                if (guideOverlay.visibility == View.VISIBLE) {
+                    guideOverlay.visibility = View.GONE
+                    return true
+                }
+                if (dthInfoBar.visibility == View.VISIBLE) {
+                    dthInfoBar.visibility = View.GONE
+                    return true
+                }
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun showEditChannelNumberDialog(channel: Channel) {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(channel.number.toString())
+            setSelection(text.length)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Edit Channel Number: ${channel.name}")
+            .setMessage("Enter custom channel number (e.g., 101):")
+            .setView(input)
+            .setPositiveButton("Save") { _, _ ->
+                val newNum = input.text.toString().toIntOrNull()
+                if (newNum != null && newNum > 0) {
+                    prefs.setCustomChannelNumber(channel.id, newNum)
+                    channel.number = newNum
+                    allChannels = allChannels.sortedBy { it.number }
+                    switchCategory(0)
+                    if (currentChannel?.id == channel.id) {
+                        updateDthInfoBar(channel)
+                    }
+                    Toast.makeText(this, "${channel.name} set to Ch $newNum", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+        private fun zapChannel(step: Int) {
+        if (allChannels.isEmpty()) return
+        val currentIdx = allChannels.indexOfFirst { it.id == currentChannel?.id }.coerceAtLeast(0)
+        val nextIdx = (currentIdx + step + allChannels.size) % allChannels.size
+        playChannel(allChannels[nextIdx])
+    }
+
+    private fun showSettingsDialog() {
+        val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_settings, null)
+        val switchGuide = dialogView.findViewById<SwitchCompat>(R.id.switchShowGuide)
+        val rbLastWatched = dialogView.findViewById<RadioButton>(R.id.rbLastWatched)
+        val rbSelectedChannel = dialogView.findViewById<RadioButton>(R.id.rbSelectedChannel)
+        val btnSetCurrentStartup = dialogView.findViewById<Button>(R.id.btnSetCurrentAsStartup)
+        val btnManagePlaylists = dialogView.findViewById<Button>(R.id.btnManagePlaylists)
+        val btnRefreshPlaylists = dialogView.findViewById<Button>(R.id.btnRefreshPlaylists)
+
+        switchGuide.isChecked = prefs.showTvGuideDefault
+        if (prefs.startupMode == "SELECTED_CHANNEL") {
+            rbSelectedChannel.isChecked = true
+        } else {
+            rbLastWatched.isChecked = true
+        }
+
+        val currentName = currentChannel?.name ?: "None"
+        btnSetCurrentStartup.text = "Set Current ($currentName) as Startup Channel"
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("SparkleBox TV Settings")
+            .setView(dialogView)
+            .setPositiveButton("Save & Close") { _, _ ->
+                prefs.showTvGuideDefault = switchGuide.isChecked
+                prefs.startupMode = if (rbSelectedChannel.isChecked) "SELECTED_CHANNEL" else "LAST_WATCHED"
+                guideOverlay.visibility = if (prefs.showTvGuideDefault) View.VISIBLE else View.GONE
+            }
+            .create()
+
+        btnSetCurrentStartup.setOnClickListener {
+            currentChannel?.let {
+                prefs.selectedStartupChannelId = it.id
+                prefs.startupMode = "SELECTED_CHANNEL"
+                rbSelectedChannel.isChecked = true
+                Toast.makeText(this, "Startup channel set to ${it.number} ${it.name}", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        btnManagePlaylists.setOnClickListener {
+            dialog.dismiss()
+            showManagePlaylistsDialog()
+        }
+
+        btnRefreshPlaylists.setOnClickListener {
+            dialog.dismiss()
+            refreshAllPlaylists(autoStartPlayback = false)
+        }
+
+        dialog.show()
+    }
+
+    private fun showManagePlaylistsDialog() {
+        val list = prefs.getPlaylists()
+        val names = list.map { "${it.name} (${it.type.name})" }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Manage Playlists (${list.size})")
+            .setItems(names) { _, which ->
+                val selected = list[which]
+                AlertDialog.Builder(this)
+                    .setTitle("Delete ${selected.name}?")
+                    .setPositiveButton("Delete") { _, _ ->
+                        prefs.removePlaylist(selected.id)
+                        refreshAllPlaylists(autoStartPlayback = true)
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setPositiveButton("+ Add New Playlist") { _, _ ->
+                showAddPlaylistDialog(isFirstRun = false)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showAddPlaylistDialog(isFirstRun: Boolean) {
+        val view = LayoutInflater.from(this).inflate(R.layout.dialog_add_playlist, null)
+        val rgType = view.findViewById<RadioGroup>(R.id.rgSourceType)
+        val etName = view.findViewById<EditText>(R.id.etPlaylistName)
+        val etUrl = view.findViewById<EditText>(R.id.etServerUrl)
+        val layoutXtream = view.findViewById<LinearLayout>(R.id.layoutXtreamFields)
+        val etUser = view.findViewById<EditText>(R.id.etUsername)
+        val etPass = view.findViewById<EditText>(R.id.etPassword)
+        val etMac = view.findViewById<EditText>(R.id.etMacAddress)
+        val etEpg = view.findViewById<EditText>(R.id.etEpgUrl)
+        val btnPickFile = view.findViewById<Button>(R.id.btnPickM3uFile)
+
+        rgType.setOnCheckedChangeListener { _, checkedId ->
+            etUrl.visibility = if (checkedId == R.id.rbM3uFile) View.GONE else View.VISIBLE
+            btnPickFile.visibility = if (checkedId == R.id.rbM3uFile) View.VISIBLE else View.GONE
+            layoutXtream.visibility = if (checkedId == R.id.rbXtream) View.VISIBLE else View.GONE
+            etMac.visibility = if (checkedId == R.id.rbStalker) View.VISIBLE else View.GONE
+        }
+
+        btnPickFile.setOnClickListener {
+            m3uFilePicker.launch(arrayOf("*/*"))
+        }
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (isFirstRun) "Welcome to SparkleBox TV — Add Playlist" else "Add Playlist / Portal")
+            .setView(view)
+            .setCancelable(!isFirstRun)
+            .setPositiveButton("Load Channels", null)
+            .apply {
+                if (!isFirstRun) setNegativeButton("Cancel", null)
+            }
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val type = when (rgType.checkedRadioButtonId) {
+                    R.id.rbM3uFile -> SourceType.M3U_LOCAL
+                    R.id.rbXtream -> SourceType.XTREAM
+                    R.id.rbStalker -> SourceType.STALKER_MAC
+                    else -> SourceType.M3U_URL
+                }
+
+                val name = etName.text.toString().trim().ifBlank { "My Playlist" }
+                val finalUrl = if (type == SourceType.M3U_LOCAL) pendingLocalFileUri else etUrl.text.toString().trim()
+
+                if (finalUrl.isBlank()) {
+                    Toast.makeText(this, "Please enter URL or pick M3U file", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+
+                val source = PlaylistSource(
+                    id = UUID.randomUUID().toString(),
+                    name = name,
+                    type = type,
+                    url = finalUrl,
+                    username = etUser.text.toString().trim(),
+                    password = etPass.text.toString().trim(),
+                    macAddress = etMac.text.toString().trim(),
+                    epgUrl = etEpg.text.toString().trim()
+                )
+
+                prefs.addPlaylist(source)
+                dialog.dismiss()
+                refreshAllPlaylists(autoStartPlayback = true)
+            }
+        }
+        dialog.show()
+    }
+
+    private fun hideSystemUI() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        WindowInsetsControllerCompat(window, window.decorView).let { controller ->
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        player?.pause()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        handler.removeCallbacksAndMessages(null)
+        player?.release()
+    }
+}
+
