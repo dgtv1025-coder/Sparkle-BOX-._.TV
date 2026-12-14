@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:padding="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <RadioGroup
+            android:id="@+id/rgSourceType"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <RadioButton
+                android:id="@+id/rbM3uUrl"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:text="M3U Link" />
+
+            <RadioButton
+                android:id="@+id/rbM3uFile"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="M3U File" />
+
+            <RadioButton
+                android:id="@+id/rbXtream"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Xtream Codes" />
+
+            <RadioButton
+                android:id="@+id/rbStalker"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Stalker / MAC" />
+        </RadioGroup>
+
+        <EditText
+            android:id="@+id/etPlaylistName"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="Playlist Name (e.g., My IPTV)" />
+
+        <EditText
+            android:id="@+id/etServerUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="M3U URL / Server Portal URL (http://...)"
+            android:inputType="textUri" />
+
+        <Button
+            android:id="@+id/btnPickM3uFile"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Select Local .m3u / .m3u8 File"
+            android:visibility="gone" />
+
+        <LinearLayout
+            android:id="@+id/layoutXtreamFields"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:visibility="gone">
+
+            <EditText
+                android:id="@+id/etUsername"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:hint="Xtream Username" />
+
+            <EditText
+                android:id="@+id/etPassword"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:hint="Xtream Password" />
+        </LinearLayout>
+
+        <EditText
+            android:id="@+id/etMacAddress"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="MAC Address (00:1A:79:XX:XX:XX)"
+            android:visibility="gone" />
+
+        <EditText
+            android:id="@+id/etEpgUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="XMLTV EPG URL (Optional)"
+            android:inputType="textUri" />
+    </LinearLayout>
+</ScrollView>
