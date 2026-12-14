@@ -141,6 +141,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.setBackgroundDrawableResource(android.R.color.black)
         setContentView(R.layout.activity_main)
         hideSystemUI()
 
@@ -148,6 +149,8 @@ class MainActivity : AppCompatActivity() {
         engine = IptvEngine(this)
 
         bindViews()
+        guideOverlay.visibility = View.GONE
+        dthInfoBar.visibility = View.GONE
         setupChannelList()
         handler.post(clockRunnable)
 
@@ -211,9 +214,7 @@ class MainActivity : AppCompatActivity() {
             activeChannelId = "",
             onChannelClick = { ch ->
                 playChannel(ch)
-                if (!prefs.showTvGuideDefault) {
-                    guideOverlay.visibility = View.GONE
-                }
+                guideOverlay.visibility = View.GONE
             },
             onChannelLongClick = { ch ->
                 showEditChannelNumberDialog(ch)
@@ -505,7 +506,7 @@ class MainActivity : AppCompatActivity() {
             tvNumberInputOverlay.text = typedNumberBuffer
             tvNumberInputOverlay.visibility = View.VISIBLE
             handler.removeCallbacks(commitTypedNumberRunnable)
-                        handler.postDelayed(commitTypedNumberRunnable, 1500)
+            handler.postDelayed(commitTypedNumberRunnable, 1500)
             return true
         }
 
