@@ -2,8 +2,7 @@ package com.sparklebox.tv.network
 
 import android.content.Context
 import android.net.Uri
-import com.google.gson.JsonObject
-import com.google.gson.JsonParser
+import android.util.Xml
 import com.sparklebox.tv.model.Channel
 import com.sparklebox.tv.model.EpgProgram
 import com.sparklebox.tv.model.PlaylistSource
@@ -12,24 +11,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
 import org.xmlpull.v1.XmlPullParser
-import org.xmlpull.v1.XmlPullParserFactory
 import java.io.BufferedReader
 import java.io.InputStreamReader
-import java.io.StringReader
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
-import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 class IptvEngine(private val context: Context) {
 
-    private val defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-
-    val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
+    private val client: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -38,7 +35,7 @@ class IptvEngine(private val context: Context) {
         sources: List<PlaylistSource>,
         customNumbers: Map<String, Int>
     ): Pair<List<Channel>, Map<String, List<EpgProgram>>> = withContext(Dispatchers.IO) {
-        val allChannels = mutableListOf<Channel>()
+        val collected = mutableListOf<Channel>()
         val epgMap = mutableMapOf<String, MutableList<EpgProgram>>()
         var autoNumber = 1
 
@@ -46,397 +43,464 @@ class IptvEngine(private val context: Context) {
             try {
                 when (source.type) {
                     SourceType.M3U_URL -> {
-                        val content = fetchUrlText(source.url)
-                        val parsed = parseM3u(content, source.id, autoNumber)
-                        allChannels.addAll(parsed.first)
-                        autoNumber += parsed.first.size
-                        val tvgUrl = source.epgUrl.ifBlank { parsed.second }
-                        if (tvgUrl.isNotBlank()) {
-                            mergeEpg(epgMap, fetchAndParseXmltv(tvgUrl))
+                        val content = fetchText(source.url)
+                        if (content.isNotBlank()) {
+                            collected.addAll(parseM3u(content, source))
                         }
                     }
                     SourceType.M3U_LOCAL -> {
-                        val content = readUriText(Uri.parse(source.url))
-                        val parsed = parseM3u(content, source.id, autoNumber)
-                        allChannels.addAll(parsed.first)
-                        autoNumber += parsed.first.size
-                        val tvgUrl = source.epgUrl.ifBlank { parsed.second }
-                        if (tvgUrl.isNotBlank()) {
-                            mergeEpg(epgMap, fetchAndParseXmltv(tvgUrl))
+                        val content = readLocalUri(source.url)
+                        if (content.isNotBlank()) {
+                            collected.addAll(parseM3u(content, source))
                         }
                     }
                     SourceType.XTREAM -> {
-                        val channels = loadXtreamChannels(source, autoNumber)
-                        allChannels.addAll(channels)
-                        autoNumber += channels.size
-                        val base = normalizeBaseUrl(source.url)
-                        val xtreamEpg = "$base/xmltv.php?username=${enc(source.username)}&password=${enc(source.password)}"
-                        val tvgUrl = source.epgUrl.ifBlank { xtreamEpg }
-                        mergeEpg(epgMap, fetchAndParseXmltv(tvgUrl))
+                        collected.addAll(loadXtreamChannels(source))
                     }
                     SourceType.STALKER_MAC -> {
-                        val channels = loadStalkerChannels(source, autoNumber)
-                        allChannels.addAll(channels)
-                        autoNumber += channels.size
-                        if (source.epgUrl.isNotBlank()) {
-                            mergeEpg(epgMap, fetchAndParseXmltv(source.epgUrl))
-                        }
+                        collected.addAll(loadStalkerChannels(source))
                     }
                 }
-            } catch (e: Exception) {
-                e.printStackTrace()
+            } catch (_: Exception) {
+            }
+
+            if (source.epgUrl.isNotBlank()) {
+                try {
+                    val xmlText = fetchText(source.epgUrl)
+                    if (xmlText.isNotBlank()) {
+                        parseXmlTv(xmlText, epgMap)
+                    }
+                } catch (_: Exception) {
+                }
             }
         }
 
-        for (ch in allChannels) {
-            customNumbers[ch.id]?.let { customNum ->
-                ch.number = customNum
-            }
+        for (ch in collected) {
+            ch.number = customNumbers[ch.id] ?: ch.number.takeIf { it > 0 } ?: autoNumber++
         }
-        val sortedChannels = allChannels.sortedBy { it.number }
-        Pair(sortedChannels, epgMap)
+
+        val sorted = collected.sortedBy { it.number }
+        val finalEpg: Map<String, List<EpgProgram>> = epgMap.mapValues { (_, list) ->
+            list.sortedBy { it.startTimeMillis }
+        }
+        sorted to finalEpg
     }
 
-    private fun parseM3u(
-        raw: String,
-        sourceId: String,
-        startNum: Int
-    ): Pair<List<Channel>, String> {
-        val channels = mutableListOf<Channel>()
-        var headerEpgUrl = ""
-        val lines = raw.lines()
-        var currentName = ""
-        var currentGroup = "General"
-        var currentLogo = ""
-        var currentTvgId = ""
-        var currentUserAgent = ""
-        var currentReferer = ""
-        var currentDrmScheme = ""
-        var currentDrmLicense = ""
-        var idx = startNum
+    private fun fetchText(url: String): String {
+        val trimmed = url.trim()
+        if (trimmed.isBlank()) return ""
+        val request = Request.Builder()
+            .url(trimmed)
+            .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+            .header("Accept", "*/*")
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return ""
+            return response.body?.string().orEmpty()
+        }
+    }
 
-        for (lineRaw in lines) {
-            val line = lineRaw.trim()
+    private fun readLocalUri(uriString: String): String {
+        val uri = Uri.parse(uriString)
+        val inputStream = context.contentResolver.openInputStream(uri) ?: return ""
+        BufferedReader(InputStreamReader(inputStream)).use { reader ->
+            return reader.readText()
+        }
+    }
+
+    private fun parseM3u(content: String, source: PlaylistSource): List<Channel> {
+        val channels = mutableListOf<Channel>()
+        val lines = content.lines()
+
+        var pendingName = ""
+        var pendingCategory = source.name.ifBlank { "Live TV" }
+        var pendingLogo = ""
+        var pendingEpgId = ""
+        var pendingChNum = 0
+        var pendingUa = ""
+        var pendingReferer = ""
+        var pendingCookie = ""
+        var pendingDrmScheme = ""
+        var pendingDrmLicense = ""
+
+        fun resetPending() {
+            pendingName = ""
+            pendingCategory = source.name.ifBlank { "Live TV" }
+            pendingLogo = ""
+            pendingEpgId = ""
+            pendingChNum = 0
+            pendingUa = ""
+            pendingReferer = ""
+            pendingCookie = ""
+            pendingDrmScheme = ""
+            pendingDrmLicense = ""
+        }
+
+        for (rawLine in lines) {
+            val line = rawLine.trim()
             if (line.isEmpty()) continue
 
-            if (line.startsWith("#EXTM3U", ignoreCase = true)) {
-                headerEpgUrl = extractAttr(line, "x-tvg-url")
-                    .ifBlank { extractAttr(line, "url-tvg") }
-            } else if (line.startsWith("#EXTINF:", ignoreCase = true)) {
-                currentName = line.substringAfterLast(",").trim()
-                currentGroup = extractAttr(line, "group-title").ifBlank { "General" }
-                currentLogo = extractAttr(line, "tvg-logo")
-                currentTvgId = extractAttr(line, "tvg-id").ifBlank { currentName }
-                val ua = extractAttr(line, "user-agent")
-                if (ua.isNotBlank()) currentUserAgent = ua
-                val ref = extractAttr(line, "referer")
-                if (ref.isNotBlank()) currentReferer = ref
-            } else if (line.startsWith("#EXTVLCOPT:", ignoreCase = true)) {
-                val opt = line.substringAfter(":")
-                if (opt.startsWith("http-user-agent=", ignoreCase = true)) {
-                    currentUserAgent = opt.substringAfter("=")
-                } else if (opt.startsWith("http-referrer=", ignoreCase = true)) {
-                    currentReferer = opt.substringAfter("=")
+            when {
+                line.startsWith("#EXTINF:", ignoreCase = true) -> {
+                    val commaIdx = line.lastIndexOf(',')
+                    val metaPart = if (commaIdx >= 0) line.substring(0, commaIdx) else line
+                    pendingName = if (commaIdx >= 0) line.substring(commaIdx + 1).trim() else "Channel"
+                    pendingEpgId = extractAttr(metaPart, "tvg-id")
+                    pendingLogo = extractAttr(metaPart, "tvg-logo")
+                    val grp = extractAttr(metaPart, "group-title")
+                    if (grp.isNotBlank()) pendingCategory = grp
+                    val chNo = extractAttr(metaPart, "tvg-chno").toIntOrNull()
+                    if (chNo != null && chNo > 0) pendingChNum = chNo
                 }
-            } else if (line.startsWith("#KODIPROP:", ignoreCase = true)) {
-                val prop = line.substringAfter(":")
-                if (prop.startsWith("inputstream.adaptive.license_type=", ignoreCase = true)) {
-                    currentDrmScheme = prop.substringAfter("=").trim()
-                } else if (prop.startsWith("inputstream.adaptive.license_key=", ignoreCase = true)) {
-                    currentDrmLicense = prop.substringAfter("=").trim()
+                line.startsWith("#EXTGRP:", ignoreCase = true) -> {
+                    val grp = line.substringAfter(":").trim()
+                    if (grp.isNotBlank()) pendingCategory = grp
                 }
-            } else if (!line.startsWith("#")) {
-                var cleanUrl = line
-                if (line.contains("|")) {
-                    cleanUrl = line.substringBefore("|")
-                    val params = line.substringAfter("|").split("&")
-                    for (p in params) {
-                        val kv = p.split("=", limit = 2)
-                        if (kv.size == 2) {
-                            if (kv[0].equals("User-Agent", true)) currentUserAgent = kv[1]
-                            if (kv[0].equals("Referer", true)) currentReferer = kv[1]
-                        }
+                line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
+                    val opt = line.substringAfter(":").trim()
+                    when {
+                        opt.startsWith("http-user-agent=", ignoreCase = true) ->
+                            pendingUa = opt.substringAfter("=").trim()
+                        opt.startsWith("http-referrer=", ignoreCase = true) ->
+                            pendingReferer = opt.substringAfter("=").trim()
+                        opt.startsWith("http-cookie=", ignoreCase = true) ->
+                            pendingCookie = opt.substringAfter("=").trim()
                     }
                 }
+                line.startsWith("#EXTHTTP:", ignoreCase = true) -> {
+                    val jsonStr = line.substringAfter(":").trim()
+                    try {
+                        val obj = JSONObject(jsonStr)
+                        if (obj.has("cookie")) pendingCookie = obj.optString("cookie", "")
+                        if (obj.has("user-agent")) pendingUa = obj.optString("user-agent", pendingUa)
+                        if (obj.has("referer")) pendingReferer = obj.optString("referer", pendingReferer)
+                    } catch (_: Exception) {}
+                }
+                line.startsWith("#KODIPROP:", ignoreCase = true) -> {
+                    val prop = line.substringAfter(":").trim()
+                    when {
+                        prop.startsWith("inputstream.adaptive.license_type=", ignoreCase = true) ->
+                            pendingDrmScheme = prop.substringAfter("=").trim()
+                        prop.startsWith("inputstream.adaptive.license_key=", ignoreCase = true) ->
+                            pendingDrmLicense = prop.substringAfter("=").trim()
+                    }
+                }
+                line.startsWith("#") -> Unit
+                else -> {
+                    var finalUrl = line
+                    val headerExtras = mutableListOf<String>()
+                    if (pendingUa.isNotBlank() && !finalUrl.contains("user-agent=", ignoreCase = true)) {
+                        headerExtras.add("user-agent=$pendingUa")
+                    }
+                    if (pendingReferer.isNotBlank() && !finalUrl.contains("referer=", ignoreCase = true)) {
+                        headerExtras.add("referer=$pendingReferer")
+                    }
+                    if (pendingCookie.isNotBlank() && !finalUrl.contains("cookie=", ignoreCase = true)) {
+                        headerExtras.add("cookie=$pendingCookie")
+                    }
+                    if (headerExtras.isNotEmpty()) {
+                        finalUrl = if (finalUrl.contains("|")) {
+                            "$finalUrl&${headerExtras.joinToString("&")}"
+                        } else {
+                            "$finalUrl|${headerExtras.joinToString("&")}"
+                        }
+                    }
 
-                val name = currentName.ifBlank { "Channel $idx" }
-                val id = "${sourceId}_${name.hashCode()}_${cleanUrl.hashCode()}"
-                channels.add(
-                    Channel(
-                        id = id,
-                        number = idx++,
-                        name = name,
-                        streamUrl = cleanUrl,
-                        category = currentGroup,
-                        logoUrl = currentLogo,
-                        epgChannelId = currentTvgId,
-                        userAgent = currentUserAgent,
-                        referer = currentReferer,
-                        drmScheme = currentDrmScheme,
-                        drmLicenseUrl = currentDrmLicense
+                    val id = "${source.id}_${pendingName}_${finalUrl.hashCode()}"
+                    channels.add(
+                        Channel(
+                            id = id,
+                            name = pendingName.ifBlank { "Channel" },
+                            number = pendingChNum,
+                            category = pendingCategory,
+                            streamUrl = finalUrl,
+                            logoUrl = pendingLogo,
+                            epgChannelId = pendingEpgId.ifBlank { pendingName },
+                            userAgent = pendingUa,
+                            referer = pendingReferer,
+                            drmScheme = pendingDrmScheme,
+                            drmLicenseUrl = pendingDrmLicense
+                        )
                     )
-                )
-                currentName = ""
-                currentUserAgent = ""
-                currentReferer = ""
-                currentDrmScheme = ""
-                currentDrmLicense = ""
+                    resetPending()
+                }
             }
         }
-        return Pair(channels, headerEpgUrl)
+        return channels
     }
 
-    private fun loadXtreamChannels(source: PlaylistSource, startNum: Int): List<Channel> {
-        val base = normalizeBaseUrl(source.url)
-        val user = enc(source.username)
-        val pass = enc(source.password)
+    private fun extractAttr(meta: String, attrName: String): String {
+        val pattern = """$attrName\s*=\s*"([^"]*)"""".toRegex(RegexOption.IGNORE_CASE)
+        val match = pattern.find(meta)
+        return match?.groupValues?.getOrNull(1)?.trim().orEmpty()
+    }
+
+    private fun loadXtreamChannels(source: PlaylistSource): List<Channel> {
+        val baseUrl = source.url.trim().trimEnd('/')
+        val user = URLEncoder.encode(source.username.trim(), "UTF-8")
+        val pass = URLEncoder.encode(source.password.trim(), "UTF-8")
+        if (baseUrl.isBlank() || user.isBlank() || pass.isBlank()) return emptyList()
 
         val catMap = mutableMapOf<String, String>()
-        try {
-            val catJson = fetchUrlText("$base/player_api.php?username=$user&password=$pass&action=get_live_categories")
-            val catArr = JsonParser.parseString(catJson).asJsonArray
-            for (el in catArr) {
-                val obj = el.asJsonObject
-                val cId = obj.get("category_id")?.asString ?: ""
-                val cName = obj.get("category_name")?.asString ?: "Live TV"
-                catMap[cId] = cName
-            }
-        } catch (_: Exception) {}
-
-        val streamJson = fetchUrlText("$base/player_api.php?username=$user&password=$pass&action=get_live_streams")
-        val streamArr = JsonParser.parseString(streamJson).asJsonArray
-        val channels = mutableListOf<Channel>()
-        var idx = startNum
-
-        for (el in streamArr) {
-            val obj = el.asJsonObject
-            val streamId = obj.get("stream_id")?.asString ?: continue
-            val name = obj.get("name")?.asString ?: "Channel $idx"
-            val icon = obj.get("stream_icon")?.asString ?: ""
-            val epgId = obj.get("epg_channel_id")?.asString ?: name
-            val catId = obj.get("category_id")?.asString ?: ""
-            val category = catMap[catId] ?: "Live TV"
-            val streamUrl = "$base/live/${source.username}/${source.password}/$streamId.m3u8"
-
-            channels.add(
-                Channel(
-                    id = "${source.id}_xtream_$streamId",
-                    number = idx++,
-                    name = name,
-                    streamUrl = streamUrl,
-                    category = category,
-                    logoUrl = icon,
-                    epgChannelId = epgId
-                )
-            )
-        }
-        return channels
-    }
-
-    private fun loadStalkerChannels(source: PlaylistSource, startNum: Int): List<Channel> {
-        val base = normalizeBaseUrl(source.url)
-        val mac = source.macAddress.trim()
-        val encodedMac = enc(mac)
-        val cookie = "mac=$encodedMac; stb_lang=en; timezone=Asia/Kolkata"
-
-        val apiEndpoint = if (base.endsWith(".php")) base else "$base/portal.php"
-
-        val handshakeUrl = "$apiEndpoint?type=stb&action=handshake&token=&JsHttpRequest=1-xml"
-        val hsResp = fetchStalkerJson(handshakeUrl, cookie, "")
-        val token = hsResp?.getAsJsonObject("js")?.get("token")?.asString ?: ""
-
-        val profileUrl = "$apiEndpoint?type=stb&action=get_profile&JsHttpRequest=1-xml"
-        fetchStalkerJson(profileUrl, cookie, token)
-
-        val genreMap = mutableMapOf<String, String>()
-        try {
-            val genreUrl = "$apiEndpoint?type=itv&action=get_genres&JsHttpRequest=1-xml"
-            val gResp = fetchStalkerJson(genreUrl, cookie, token)
-            val gArr = gResp?.getAsJsonArray("js")
-            if (gArr != null) {
-                for (el in gArr) {
-                    val obj = el.asJsonObject
-                    genreMap[obj.get("id")?.asString ?: ""] = obj.get("title")?.asString ?: "TV"
+        val catJson = fetchText("$baseUrl/player_api.php?username=$user&password=$pass&action=get_live_categories")
+        if (catJson.isNotBlank()) {
+            try {
+                val arr = JSONArray(catJson)
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val cid = item.optString("category_id", "")
+                    val cname = item.optString("category_name", "Live TV")
+                    if (cid.isNotBlank()) catMap[cid] = cname
                 }
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+        }
 
-        val chUrl = "$apiEndpoint?type=itv&action=get_all_channels&JsHttpRequest=1-xml"
-        val chResp = fetchStalkerJson(chUrl, cookie, token)
-        val dataArr = chResp?.getAsJsonObject("js")?.getAsJsonArray("data") ?: return emptyList()
+        val streamJson = fetchText("$baseUrl/player_api.php?username=$user&password=$pass&action=get_live_streams")
+        if (streamJson.isBlank()) return emptyList()
 
-        val channels = mutableListOf<Channel>()
-        var idx = startNum
-        for (el in dataArr) {
-            val obj = el.asJsonObject
-            val chId = obj.get("id")?.asString ?: continue
-            val name = obj.get("name")?.asString ?: "Channel $idx"
-            val cmd = obj.get("cmd")?.asString ?: continue
-            val logo = obj.get("logo")?.asString ?: ""
-            val genreId = obj.get("tv_genre_id")?.asString ?: ""
-            val category = genreMap[genreId] ?: "Stalker TV"
+        val result = mutableListOf<Channel>()
+        try {
+            val arr = JSONArray(streamJson)
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val streamId = item.optString("stream_id", "")
+                if (streamId.isBlank()) continue
+                val name = item.optString("name", "Channel $streamId")
+                val catId = item.optString("category_id", "")
+                val category = catMap[catId] ?: item.optString("category_name", source.name.ifBlank { "Live TV" })
+                val logo = item.optString("stream_icon", "")
+                val epgId = item.optString("epg_channel_id", name)
+                val streamUrl = "$baseUrl/live/$user/$pass/$streamId.m3u8"
 
-            channels.add(
-                Channel(
-                    id = "${source.id}_stalker_$chId",
-                    number = idx++,
-                    name = name,
-                    streamUrl = cmd,
-                    category = category,
-                    logoUrl = logo,
-                    epgChannelId = chId,
-                    isStalkerCmd = true,
-                    portalUrl = apiEndpoint,
-                    portalMac = mac,
-                    portalToken = token
+                result.add(
+                    Channel(
+                        id = "${source.id}_xt_$streamId",
+                        name = name,
+                        number = 0,
+                        category = category,
+                        streamUrl = streamUrl,
+                        logoUrl = logo,
+                        epgChannelId = epgId
+                    )
                 )
-            )
-        }
-        return channels
-    }
-
-    suspend fun resolveStalkerStreamUrl(channel: Channel): String = withContext(Dispatchers.IO) {
-        if (!channel.isStalkerCmd) return@withContext channel.streamUrl
-        try {
-            val encodedMac = enc(channel.portalMac)
-            val cookie = "mac=$encodedMac; stb_lang=en; timezone=Asia/Kolkata"
-            val encodedCmd = enc(channel.streamUrl)
-            val linkApi = "${channel.portalUrl}?type=itv&action=create_link&cmd=$encodedCmd&JsHttpRequest=1-xml"
-            val resp = fetchStalkerJson(linkApi, cookie, channel.portalToken)
-            var resolved = resp?.getAsJsonObject("js")?.get("cmd")?.asString ?: channel.streamUrl
-            if (resolved.startsWith("ffmpeg ", ignoreCase = true)) {
-                resolved = resolved.substring(7).trim()
-            }
-            resolved
-        } catch (e: Exception) {
-            e.printStackTrace()
-            channel.streamUrl.removePrefix("ffmpeg ").trim()
-        }
-    }
-
-    private fun fetchStalkerJson(url: String, cookie: String, token: String): JsonObject? {
-        val builder = Request.Builder()
-            .url(url)
-            .header("User-Agent", "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3")
-            .header("X-User-Agent", "Model: MAG250; Link: WiFi")
-            .header("Cookie", cookie)
-        if (token.isNotBlank()) {
-            builder.header("Authorization", "Bearer $token")
-        }
-        client.newCall(builder.build()).execute().use { resp ->
-            val body = resp.body?.string() ?: return null
-            return JsonParser.parseString(body).asJsonObject
-        }
-    }
-
-    private fun fetchAndParseXmltv(epgUrl: String): Map<String, List<EpgProgram>> {
-        val result = mutableMapOf<String, MutableList<EpgProgram>>()
-        try {
-            val xmlText = fetchUrlText(epgUrl)
-            val factory = XmlPullParserFactory.newInstance()
-            val parser = factory.newPullParser()
-            parser.setInput(StringReader(xmlText))
-
-            val fmt = SimpleDateFormat("yyyyMMddHHmmss Z", Locale.US)
-            val fmtNoTz = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("UTC")
-            }
-
-            var eventType = parser.eventType
-            var currentChannel = ""
-            var currentStart = 0L
-            var currentEnd = 0L
-            var currentTitle = ""
-            var currentDesc = ""
-            var inProgramme = false
-
-            while (eventType != XmlPullParser.END_DOCUMENT) {
-                when (eventType) {
-                    XmlPullParser.START_TAG -> {
-                        when (parser.name) {
-                            "programme" -> {
-                                inProgramme = true
-                                currentChannel = parser.getAttributeValue(null, "channel") ?: ""
-                                currentStart = parseXmltvDate(parser.getAttributeValue(null, "start"), fmt, fmtNoTz)
-                                currentEnd = parseXmltvDate(parser.getAttributeValue(null, "stop"), fmt, fmtNoTz)
-                                currentTitle = ""
-                                currentDesc = ""
-                            }
-                            "title" -> if (inProgramme) currentTitle = parser.nextText()
-                            "desc" -> if (inProgramme) currentDesc = parser.nextText()
-                        }
-                    }
-                    XmlPullParser.END_TAG -> {
-                        if (parser.name == "programme" && inProgramme && currentChannel.isNotBlank()) {
-                            result.getOrPut(currentChannel) { mutableListOf() }.add(
-                                EpgProgram(currentChannel, currentTitle, currentStart, currentEnd, currentDesc)
-                            )
-                            inProgramme = false
-                        }
-                    }
-                }
-                eventType = parser.next()
             }
         } catch (_: Exception) {}
         return result
     }
 
-    private fun parseXmltvDate(raw: String?, fmt: SimpleDateFormat, fmtNoTz: SimpleDateFormat): Long {
-        if (raw.isNullOrBlank()) return 0L
-        return try {
-            fmt.parse(raw)?.time ?: 0L
-        } catch (_: Exception) {
+    private fun loadStalkerChannels(source: PlaylistSource): List<Channel> {
+        val mac = source.macAddress.trim()
+        val portalBase = normalizePortalBase(source.url.trim())
+        if (portalBase.isBlank() || mac.isBlank()) return emptyList()
+
+        val token = fetchStalkerToken(portalBase, mac)
+        val genreMap = mutableMapOf<String, String>()
+
+        val genreJson = callStalkerApi(portalBase, mac, token, "type=itv&action=get_genres")
+        if (genreJson.isNotBlank()) {
             try {
-                fmtNoTz.parse(raw.take(14))?.time ?: 0L
-            } catch (_: Exception) { 0L }
+                val root = JSONTokener(genreJson).nextValue()
+                val jsObj = when (root) {
+                    is JSONObject -> root.opt("js")
+                    else -> null
+                }
+                if (jsObj is JSONObject) {
+                    val keys = jsObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val gObj = jsObj.optJSONObject(k)
+                        val title = gObj?.optString("title", "") ?: ""
+                        if (title.isNotBlank()) genreMap[k] = title
+                    }
+                } else if (jsObj is JSONArray) {
+                    for (i in 0 until jsObj.length()) {
+                        val gObj = jsObj.optJSONObject(i) ?: continue
+                        val id = gObj.optString("id", "")
+                        val title = gObj.optString("title", "")
+                        if (id.isNotBlank() && title.isNotBlank()) genreMap[id] = title
+                    }
+                }
+            } catch (_: Exception) {}
         }
-    }
 
-    private fun mergeEpg(
-        target: MutableMap<String, MutableList<EpgProgram>>,
-        incoming: Map<String, List<EpgProgram>>
-    ) {
-        for ((k, v) in incoming) {
-            target.getOrPut(k) { mutableListOf() }.addAll(v)
-        }
-    }
+        val chJson = callStalkerApi(portalBase, mac, token, "type=itv&action=get_all_channels")
+        if (chJson.isBlank()) return emptyList()
 
-    private fun fetchUrlText(url: String): String {
-        val req = Request.Builder()
-            .url(url.trim())
-            .header("User-Agent", defaultUserAgent)
-            .build()
-        client.newCall(req).execute().use { resp ->
-            return resp.body?.string() ?: ""
-        }
-    }
+        val list = mutableListOf<Channel>()
+        try {
+            val root = JSONTokener(chJson).nextValue()
+            val jsObj = if (root is JSONObject) root.opt("js") else null
+            val dataArray: JSONArray? = when (jsObj) {
+                is JSONObject -> jsObj.optJSONArray("data")
+                is JSONArray -> jsObj
+                else -> null
+            }
 
-    private fun readUriText(uri: Uri): String {
-        val sb = StringBuilder()
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            BufferedReader(InputStreamReader(input)).use { reader ->
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    sb.append(line).append("\n")
+            if (dataArray != null) {
+                for (i in 0 until dataArray.length()) {
+                    val item = dataArray.optJSONObject(i) ?: continue
+                    val name = item.optString("name", "Channel")
+                    val cmd = item.optString("cmd", "")
+                    if (cmd.isBlank()) continue
+                    val genreId = item.optString("tv_genre_id", "")
+                    val category = genreMap[genreId] ?: source.name.ifBlank { "Stalker TV" }
+                    val logo = item.optString("logo", "")
+                    val xmltvId = item.optString("xmltv_id", name)
+                    val chNum = item.optString("number", "0").toIntOrNull() ?: 0
+
+                    list.add(
+                        Channel(
+                            id = "${source.id}_st_${item.optString("id", i.toString())}",
+                            name = name,
+                            number = chNum,
+                            category = category,
+                            streamUrl = cmd,
+                            logoUrl = logo,
+                            epgChannelId = xmltvId,
+                            isStalkerCmd = true,
+                            portalUrl = portalBase,
+                            portalMac = mac,
+                            portalToken = token
+                        )
+                    )
                 }
             }
+        } catch (_: Exception) {}
+        return list
+    }
+
+    suspend fun resolveStalkerStreamUrl(channel: Channel): String = withContext(Dispatchers.IO) {
+        val rawCmd = channel.streamUrl.trim()
+        if (rawCmd.startsWith("http://", true) || rawCmd.startsWith("https://", true) || rawCmd.startsWith("rtmp://", true)) {
+            return@withContext rawCmd
         }
-        return sb.toString()
-    }
+        val portalBase = normalizePortalBase(channel.portalUrl)
+        val mac = channel.portalMac.trim()
+        if (portalBase.isBlank() || mac.isBlank()) return@withContext rawCmd
 
-    private fun extractAttr(line: String, attr: String): String {
-        val pattern = "$attr=\"([^\"]*)\""
-        val regex = Regex(pattern, RegexOption.IGNORE_CASE)
-        return regex.find(line)?.groupValues?.getOrNull(1)?.trim() ?: ""
-    }
-
-    private fun normalizeBaseUrl(url: String): String {
-        var clean = url.trim().removeSuffix("/")
-        if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
-            clean = "http://$clean"
+        val token = channel.portalToken.ifBlank { fetchStalkerToken(portalBase, mac) }
+        val encodedCmd = URLEncoder.encode(rawCmd, "UTF-8")
+        val resp = callStalkerApi(portalBase, mac, token, "type=itv&action=create_link&cmd=$encodedCmd")
+        if (resp.isNotBlank()) {
+            try {
+                val obj = JSONObject(resp)
+                val js = obj.optJSONObject("js")
+                val link = js?.optString("cmd", "") ?: ""
+                if (link.isNotBlank()) {
+                    val cleaned = link.removePrefix("ffmpeg ").trim()
+                    if (cleaned.isNotBlank()) return@withContext cleaned
+                }
+            } catch (_: Exception) {}
         }
-        return clean
+        rawCmd
     }
 
-    private fun enc(value: String): String = URLEncoder.encode(value.trim(), "UTF-8")
+    private fun normalizePortalBase(raw: String): String {
+        val clean = raw.trim().trimEnd('/')
+        return when {
+            clean.endsWith("/c") -> clean.dropLast(2)
+            clean.endsWith("/portal.php") -> clean.substringBeforeLast("/portal.php")
+            else -> clean
+        }
+    }
+
+    private fun fetchStalkerToken(portalBase: String, mac: String): String {
+        val resp = callStalkerApi(portalBase, mac, "", "type=stb&action=handshake&token=")
+        if (resp.isBlank()) return ""
+        return try {
+            val obj = JSONObject(resp)
+            obj.optJSONObject("js")?.optString("token", "") ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun callStalkerApi(portalBase: String, mac: String, token: String, queryAction: String): String {
+        val encMac = URLEncoder.encode(mac, "UTF-8")
+        val endpoint = if (portalBase.endsWith("/stalker_portal", true)) {
+            "$portalBase/server/load.php?$queryAction&JsHttpRequest=1-xml"
+        } else {
+            "$portalBase/stalker_portal/server/load.php?$queryAction&JsHttpRequest=1-xml"
+        }
+
+        val builder = Request.Builder()
+            .url(endpoint)
+            .header("User-Agent", "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3")
+            .header("Cookie", "mac=$encMac; stb_lang=en; timezone=Asia/Kolkata")
+            .header("X-User-Agent", "Model: MAG250; Link: WiFi")
+            .header("Referer", "$portalBase/stalker_portal/c/")
+
+        if (token.isNotBlank()) {
+            builder.header("Authorization", "Bearer $token")
+        }
+
+        client.newCall(builder.build()).execute().use { response ->
+            if (!response.isSuccessful) return ""
+            return response.body?.string().orEmpty()
+        }
+    }
+
+    private fun parseXmlTv(xmlContent: String, epgMap: MutableMap<String, MutableList<EpgProgram>>) {
+        try {
+            val parser = Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+            parser.setInput(xmlContent.reader())
+
+            var eventType = parser.eventType
+            var channelId = ""
+            var startMillis = 0L
+            var stopMillis = 0L
+            var title = ""
+
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                when (eventType) {
+                    XmlPullParser.START_TAG -> {
+                        if (parser.name.equals("programme", ignoreCase = true)) {
+                            channelId = parser.getAttributeValue(null, "channel").orEmpty().trim()
+                            startMillis = parseXmlTvTime(parser.getAttributeValue(null, "start").orEmpty().trim())
+                            stopMillis = parseXmlTvTime(parser.getAttributeValue(null, "stop").orEmpty())
+                            title = ""
+                        } else if (parser.name.equals("title", ignoreCase = true) && channelId.isNotBlank()) {
+                            if (parser.next() == XmlPullParser.TEXT) {
+                                title = parser.text.orEmpty().trim()
+                            }
+                        }
+                    }
+                    XmlPullParser.END_TAG -> {
+                        if (parser.name.equals("programme", ignoreCase = true)) {
+                            if (channelId.isNotBlank() && title.isNotBlank() && startMillis > 0L) {
+                                val endVal = if (stopMillis > startMillis) stopMillis else startMillis + 3600000L
+                                val list = epgMap.getOrPut(channelId) { mutableListOf() }
+                                list.add(
+                                    EpgProgram(
+                                        channelId = channelId,
+                                        title = title,
+                                        startTimeMillis = startMillis,
+                                        endTimeMillis = endVal
+                                    )
+                                )
+                            }
+                            channelId = ""
+                            startMillis = 0L
+                            stopMillis = 0L
+                            title = ""
+                        }
+                    }
+                }
+                eventType = parser.next()
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun parseXmlTvTime(raw: String): Long {
+        val clean = raw.trim().substringBefore(" ").trim()
+        if (clean.length < 14) return 0L
+        return try {
+            val fmt = SimpleDateFormat("yyyyMMddHHmmss", Locale.US)
+            fmt.parse(clean.substring(0, 14))?.time ?: 0L
+        } catch (_: Exception) {
+            0L
+        }
+    }
 }
