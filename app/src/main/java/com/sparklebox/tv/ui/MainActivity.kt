@@ -295,7 +295,7 @@ class MainActivity : AppCompatActivity() {
         return when {
             lower.endsWith(".m3u8") || lower.contains("m3u8") -> MimeTypes.APPLICATION_M3U8
             lower.endsWith(".mpd") || lower.contains(".mpd") -> MimeTypes.APPLICATION_MPD
-            lower.endsWith(".ts") || lower.contains("/ts/") -> MimeTypes.APPLICATION_MP2T
+            lower.endsWith(".ts") || lower.contains("/ts/") -> MimeTypes.VIDEO_MP2T
             lower.endsWith(".mp4") -> MimeTypes.VIDEO_MP4
             else -> null
         }
@@ -307,13 +307,12 @@ class MainActivity : AppCompatActivity() {
         val queryPart = if (originalUrl.contains("?")) "?" + originalUrl.substringAfter("?") else ""
 
         if (basePart.endsWith(".m3u8", ignoreCase = true)) {
-            list.add(basePart.dropLast(5) + ".ts" + queryPart to MimeTypes.APPLICATION_MP2T)
+            list.add(basePart.dropLast(5) + ".ts" + queryPart to MimeTypes.VIDEO_MP2T)
         } else if (basePart.endsWith(".ts", ignoreCase = true)) {
             list.add(basePart.dropLast(3) + ".m3u8" + queryPart to MimeTypes.APPLICATION_M3U8)
         } else {
-            // Extensionless or dynamic live URL: try HLS first, then MPEG-TS
             list.add(originalUrl to MimeTypes.APPLICATION_M3U8)
-            list.add(originalUrl to MimeTypes.APPLICATION_MP2T)
+            list.add(originalUrl to MimeTypes.VIDEO_MP2T)
         }
         return list
     }
@@ -506,7 +505,7 @@ class MainActivity : AppCompatActivity() {
             tvNumberInputOverlay.text = typedNumberBuffer
             tvNumberInputOverlay.visibility = View.VISIBLE
             handler.removeCallbacks(commitTypedNumberRunnable)
-            handler.postDelayed(commitTypedNumberRunnable, 1500)
+                        handler.postDelayed(commitTypedNumberRunnable, 1500)
             return true
         }
 
