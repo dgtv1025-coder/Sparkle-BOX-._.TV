@@ -35,6 +35,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -64,6 +65,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: PrefManager
     private lateinit var engine: IptvEngine
     private var player: ExoPlayer? = null
+    private var playerListener: Player.Listener? = null
 
     private lateinit var playerView: PlayerView
     private lateinit var dthInfoBar: View
@@ -290,36 +292,43 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun detectMimeType(url: String, forceType: String?): String? {
-        if (!forceType.isNullOrBlank()) return forceType
-        val lower = url.substringBefore("?").lowercase(Locale.ROOT)
+    private fun detectStrictMimeType(url: String): String? {
+        val lower = url.substringBefore("|").substringBefore("?").lowercase(Locale.ROOT)
         return when {
-            lower.endsWith(".m3u8") || lower.contains("m3u8") -> MimeTypes.APPLICATION_M3U8
-            lower.endsWith(".mpd") || lower.contains(".mpd") -> MimeTypes.APPLICATION_MPD
-            lower.endsWith(".ts") || lower.contains("/ts/") -> MimeTypes.VIDEO_MP2T
+            lower.endsWith(".m3u8") -> MimeTypes.APPLICATION_M3U8
+            lower.endsWith(".mpd") -> MimeTypes.APPLICATION_MPD
+            lower.endsWith(".ts") -> MimeTypes.VIDEO_MP2T
             lower.endsWith(".mp4") -> MimeTypes.VIDEO_MP4
             else -> null
         }
     }
 
-    private fun buildFallbackUrls(originalUrl: String): List<Pair<String, String?>> {
-        val list = mutableListOf<Pair<String, String?>>()
-        val basePart = originalUrl.substringBefore("?")
-        val queryPart = if (originalUrl.contains("?")) "?" + originalUrl.substringAfter("?") else ""
+    private fun buildRetryCandidates(cleanUrl: String): List<Pair<String, String?>> {
+        val candidates = mutableListOf<Pair<String, String?>>()
+        val basePart = cleanUrl.substringBefore("?")
+        val queryPart = if (cleanUrl.contains("?")) "?" + cleanUrl.substringAfter("?") else ""
 
+        // Attempt 1: Same URL with VLC user agent and auto-detected mime
+        candidates.add(cleanUrl to detectStrictMimeType(cleanUrl))
+
+        // Attempt 2 & 3: Swap .m3u8 <-> .ts only when explicit extension exists
         if (basePart.endsWith(".m3u8", ignoreCase = true)) {
-            list.add(basePart.dropLast(5) + ".ts" + queryPart to MimeTypes.VIDEO_MP2T)
+            val tsUrl = basePart.dropLast(5) + ".ts" + queryPart
+            candidates.add(tsUrl to MimeTypes.VIDEO_MP2T)
         } else if (basePart.endsWith(".ts", ignoreCase = true)) {
-            list.add(basePart.dropLast(3) + ".m3u8" + queryPart to MimeTypes.APPLICATION_M3U8)
-        } else {
-            list.add(originalUrl to MimeTypes.APPLICATION_M3U8)
-            list.add(originalUrl to MimeTypes.VIDEO_MP2T)
+            val hlsUrl = basePart.dropLast(3) + ".m3u8" + queryPart
+            candidates.add(hlsUrl to MimeTypes.APPLICATION_M3U8)
         }
-        return list
+        return candidates
     }
 
     private fun startExoPlayer(rawUrl: String, channel: Channel, attempt: Int) {
-        player?.release()
+        player?.let { existing ->
+            playerListener?.let { existing.removeListener(it) }
+            existing.release()
+        }
+        player = null
+        playerListener = null
 
         var cleanUrl = rawUrl.trim()
         var customUa = channel.userAgent
@@ -342,20 +351,27 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val fallbacks = buildFallbackUrls(cleanUrl)
-        val (targetUrl, explicitMime) = if (attempt == 0) {
-            cleanUrl to detectMimeType(cleanUrl, null)
-        } else {
-            val idx = attempt - 1
-            if (idx < fallbacks.size) fallbacks[idx] else cleanUrl to null
+        if (cleanUrl.isBlank()) {
+            Toast.makeText(this, "Empty stream URL", Toast.LENGTH_SHORT).show()
+            return
         }
 
-        val ua = if (attempt % 2 == 1) {
-            "VLC/3.0.20 LibVLC/3.0.20"
-        } else if (channel.isStalkerCmd) {
-            customUa.ifBlank { "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3" }
+        val retryList = buildRetryCandidates(cleanUrl)
+        val (targetUrl, mimeType) = if (attempt == 0) {
+            cleanUrl to detectStrictMimeType(cleanUrl)
         } else {
-            customUa.ifBlank { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" }
+            val idx = attempt - 1
+            if (idx < retryList.size) retryList[idx] else cleanUrl to null
+        }
+
+        val ua = when {
+            attempt == 1 -> "VLC/3.0.20 LibVLC/3.0.20"
+            channel.isStalkerCmd -> customUa.ifBlank {
+                "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
+            }
+            else -> customUa.ifBlank {
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+            }
         }
 
         val headers = mutableMapOf(
@@ -388,16 +404,21 @@ class MainActivity : AppCompatActivity() {
         val renderersFactory = DefaultRenderersFactory(this)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
 
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(4000, 15000, 1000, 2000)
+            .build()
+
         val exo = ExoPlayer.Builder(this, renderersFactory)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory))
+            .setLoadControl(loadControl)
             .build()
 
         playerView.player = exo
         player = exo
 
         val mediaItemBuilder = MediaItem.Builder().setUri(targetUrl)
-        if (explicitMime != null) {
-            mediaItemBuilder.setMimeType(explicitMime)
+        if (mimeType != null) {
+            mediaItemBuilder.setMimeType(mimeType)
         }
 
         if (channel.drmScheme.contains("clearkey", ignoreCase = true) && channel.drmLicenseUrl.isNotBlank()) {
@@ -414,23 +435,25 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        exo.setMediaItem(mediaItemBuilder.build())
-        exo.playWhenReady = true
-        exo.prepare()
-
-        exo.addListener(object : Player.Listener {
+        val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                if (currentChannel?.id == channel.id && attempt <= fallbacks.size) {
+                if (currentChannel?.id == channel.id && attempt < retryList.size) {
                     startExoPlayer(rawUrl, channel, attempt = attempt + 1)
                     return
                 }
                 Toast.makeText(
                     this@MainActivity,
-                    "Stream unavailable (${error.errorCodeName})",
+                    "Stream error (${error.errorCodeName})",
                     Toast.LENGTH_SHORT
                 ).show()
             }
-        })
+        }
+        playerListener = listener
+        exo.addListener(listener)
+
+        exo.setMediaItem(mediaItemBuilder.build())
+        exo.playWhenReady = true
+        exo.prepare()
     }
 
     private fun updateDthInfoBar(channel: Channel) {
@@ -769,6 +792,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         handler.removeCallbacksAndMessages(null)
-        player?.release()
+        player?.let { existing ->
+            playerListener?.let { existing.removeListener(it) }
+            existing.release()
+        }
+        player = null
     }
 }
