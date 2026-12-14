@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.SparkleBoxTV" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">#0095EB</item>
+        <item name="colorPrimaryVariant">#006BB3</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:windowBackground">#000000</item>
+    </style>
+</resources>
