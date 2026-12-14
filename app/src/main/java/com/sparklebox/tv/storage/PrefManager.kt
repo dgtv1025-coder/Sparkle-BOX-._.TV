@@ -44,7 +44,7 @@ class PrefManager(context: Context) {
     fun getCustomNumbers(): MutableMap<String, Int> {
         val json = prefs.getString("custom_numbers", null) ?: return mutableMapOf()
         val type = object : TypeToken<MutableMap<String, Int>>() {}.type
-        return gson.fromJson(json, type) ?: mutableMapOf()
+        return gson.fromJson(json, type) ?: mutableListOf()
     }
 
     fun setCustomChannelNumber(channelId: String, newNumber: Int) {
@@ -54,7 +54,7 @@ class PrefManager(context: Context) {
     }
 
     var showTvGuideDefault: Boolean
-        get() = prefs.getBoolean("show_tv_guide", true)
+        get() = prefs.getBoolean("show_tv_guide", false)
         set(value) = prefs.edit().putBoolean("show_tv_guide", value).apply()
 
     var startupMode: String
