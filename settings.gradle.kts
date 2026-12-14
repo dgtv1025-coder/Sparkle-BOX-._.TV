@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "SparkleBoxTV"
+rootProject.name = "SparkleBox-TV"
 include(":app")
